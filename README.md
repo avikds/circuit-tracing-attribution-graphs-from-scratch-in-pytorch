@@ -11,6 +11,7 @@ python scaffold.py
 ## Steps
 
 - [x] **1.** run_with_cache
+- [x] **2.** jumprelu
 
 ---
 

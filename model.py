@@ -83,3 +83,101 @@ def run_with_cache(model, tokens):
 
     return cache
 
+# Step 2 - jumprelu
+class JumpReLUFunction(torch.autograd.Function):
+    """
+    JumpReLU activation with a straight-through gradient estimator.
+
+    Forward:
+        JumpReLU(z) = z * H(z - threshold)
+
+    Backward:
+        Uses surrogate derivatives for both z and threshold.
+    """
+
+    @staticmethod
+    def forward(ctx, z, threshold, bandwidth):
+        """Apply the exact JumpReLU activation."""
+        # Convert a scalar threshold into a tensor when necessary.
+        threshold_is_tensor = isinstance(threshold, torch.Tensor)
+
+        if threshold_is_tensor:
+            theta = threshold
+        else:
+            theta = torch.as_tensor(
+                threshold,
+                dtype=z.dtype,
+                device=z.device
+            )
+
+        # Save tensors and metadata for the backward pass.
+        ctx.save_for_backward(z, theta)
+        ctx.z_shape = z.shape
+        ctx.threshold_shape = theta.shape
+        ctx.threshold_is_tensor = threshold_is_tensor
+        ctx.bandwidth = bandwidth
+
+        # Exact forward pass: z * H(z - threshold).
+        return z * (z > theta).to(dtype=z.dtype)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        """Compute the straight-through pseudo-gradients."""
+        z, theta = ctx.saved_tensors
+        bandwidth = ctx.bandwidth
+
+        # Broadcast inputs to their common shape.
+        z_b, theta_b = torch.broadcast_tensors(z, theta)
+
+        # Normalized distance from the threshold.
+        u = (z_b - theta_b) / bandwidth
+
+        # Heaviside step function: H(z - threshold).
+        step = (z_b > theta_b).to(dtype=z_b.dtype)
+
+        # Rectangle kernel: K(u) = 1 when |u| < 1/2, else 0.
+        kernel = (u.abs() < 0.5).to(dtype=z_b.dtype)
+
+        # Common term in the pseudo-derivatives.
+        surrogate = (theta_b / bandwidth) * kernel
+
+        # Pseudo-derivative with respect to z:
+        # H(z - threshold) + (threshold / bandwidth) * K(u).
+        grad_z = grad_output * (step + surrogate)
+
+        # Pseudo-derivative with respect to threshold:
+        # -(threshold / bandwidth) * K(u).
+        grad_threshold = -grad_output * surrogate
+
+        # Account for broadcasting by reducing gradients to
+        # the original input shapes.
+        grad_z = grad_z.sum_to_size(ctx.z_shape)
+
+        if ctx.threshold_is_tensor:
+            grad_threshold = grad_threshold.sum_to_size(
+                ctx.threshold_shape
+            )
+        else:
+            grad_threshold = None
+
+        return grad_z, grad_threshold, None
+
+
+def jumprelu(z, threshold, bandwidth=1.0):
+    """
+    Apply JumpReLU with a straight-through gradient estimator.
+
+    Args:
+        z (torch.Tensor): Input activation tensor.
+        threshold (torch.Tensor or float): Activation threshold.
+        bandwidth (float): Width parameter controlling the surrogate
+            gradient region. Defaults to 1.0.
+
+    Returns:
+        torch.Tensor: JumpReLU activations with custom gradients.
+    """
+    if bandwidth <= 0:
+        raise ValueError("bandwidth must be positive.")
+
+    return JumpReLUFunction.apply(z, threshold, bandwidth)
+
