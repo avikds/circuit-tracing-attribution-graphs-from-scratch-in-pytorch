@@ -22,6 +22,7 @@ python scaffold.py
 - [x] **10.** logit_influence
 - [x] **11.** prune_graph
 - [x] **12.** graph_scores
+- [x] **13.** constrained_patch
 
 ---
 

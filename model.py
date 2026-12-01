@@ -1718,3 +1718,216 @@ def graph_scores(A, logit_weights, is_emb, is_error):
         float(completeness.item())
     )
 
+# Step 13 - constrained_patch
+def constrained_patch(
+    model,
+    clt,
+    tokens,
+    factors,
+    end_layer,
+    freeze_norm=False
+):
+    """
+    Perform constrained feature patching inside the real Transformer.
+
+    Selected feature activations are multiplied by specified factors.
+    Their effects are propagated through the transcoder's decoder,
+    while MLP outputs up to end_layer are clamped to their clean
+    outputs plus the intervention-induced changes.
+
+    Attention patterns are always frozen to those from the clean pass.
+    Normalization denominators can optionally be frozen as well.
+
+    Args:
+        model: Original Transformer model.
+        clt: Trained CrossLayerTranscoder instance.
+        tokens (torch.Tensor): One-dimensional input token tensor (T,).
+        factors (dict): Mapping of (layer, position, feature_index)
+            to a multiplicative intervention factor.
+        end_layer (int): Last layer whose MLP output is clamped.
+            Layers after this execute their original MLPs normally.
+        freeze_norm (bool): Whether to use the original normalization
+            denominators. Defaults to False.
+
+    Returns:
+        dict:
+            logits (torch.Tensor): Final-token logits of shape (n_vocab,).
+            resid_mid (torch.Tensor): Read-point residual streams
+                of shape (n_layers, T, d_model).
+    """
+
+    with torch.no_grad():
+
+        # ---------------------------------------------------------
+        # 1. Record the clean forward pass.
+        # ---------------------------------------------------------
+
+        # Cache all original Transformer computations.
+        cache = run_with_cache(model, tokens[None])
+
+        # Extract model dimensions.
+        n_layers = model.n_layers
+        seq_len = tokens.shape[0]
+
+        # Validate the final clamped layer.
+        if not 0 <= end_layer < n_layers:
+            raise ValueError(
+                f"end_layer must be between 0 and {n_layers - 1}."
+            )
+
+        # Use an empty dictionary when no interventions are provided.
+        factors = factors or {}
+
+        # Stack clean residual streams at the MLP read points.
+        # Shape: (n_layers, 1, T, d_model).
+        clean_resid_mid = torch.stack(cache["resid_mid"])
+
+        # Compute feature activations from the clean forward pass.
+        # Shape: (n_layers, 1, T, n_features).
+        acts = clt.encode(clean_resid_mid)
+
+        # Obtain decoder vectors in the model's original units.
+        # Shape: (n_layers, n_layers, n_features, d_model).
+        dec_vectors = clt.dec_vectors()
+
+        # ---------------------------------------------------------
+        # 2. Initialize the patched forward pass.
+        # ---------------------------------------------------------
+
+        # Start from the original embedding stream.
+        x = cache["embed"].clone()
+
+        # Store residual streams at every MLP read point.
+        resid_mid = []
+
+        # ---------------------------------------------------------
+        # 3. Run the Transformer with constrained patching.
+        # ---------------------------------------------------------
+
+        for l in range(n_layers):
+
+            # -----------------------------------------------------
+            # A. Normalize the current residual stream.
+            # -----------------------------------------------------
+
+            if freeze_norm:
+                # Reuse the original attention normalization denominator.
+                denom = cache["attn_denom"][l]
+            else:
+                # Recompute the denominator from the patched stream.
+                denom = norm_denominator(x)
+
+            n = center(x) / denom
+
+            # -----------------------------------------------------
+            # B. Apply attention with the original frozen pattern.
+            # -----------------------------------------------------
+
+            attn_out = model.attention_output(
+                l,
+                n,
+                cache["pattern"][l]
+            )
+
+            # Update the residual stream after attention.
+            x = x + attn_out
+
+            # Record the MLP read-point residual stream.
+            # Shape per layer: (T, d_model).
+            resid_mid.append(x[0].clone())
+
+            # -----------------------------------------------------
+            # C. Construct the MLP output.
+            # -----------------------------------------------------
+
+            if l <= end_layer:
+
+                # Begin with the original clean MLP output.
+                # Clone it to avoid modifying the original cache.
+                y = cache["mlp_out"][l].clone()
+
+                # Add the change induced by every patched feature
+                # that can write to the current output layer.
+                for (s, c, i), multiplier in factors.items():
+
+                    # Features from future source layers cannot
+                    # contribute to an earlier output layer.
+                    if s > l:
+                        continue
+
+                    # Validate feature and token-position indices.
+                    if not 0 <= s < n_layers:
+                        raise IndexError(
+                            f"Invalid source layer: {s}."
+                        )
+
+                    if not 0 <= c < seq_len:
+                        raise IndexError(
+                            f"Invalid token position: {c}."
+                        )
+
+                    if not 0 <= i < clt.n_features:
+                        raise IndexError(
+                            f"Invalid feature index: {i}."
+                        )
+
+                    # Original clean feature activation.
+                    activation = acts[s, 0, c, i]
+
+                    # Change in activation caused by multiplying
+                    # the feature by the specified factor.
+                    delta_activation = (
+                        multiplier - 1.0
+                    ) * activation
+
+                    # Decode the feature's change into the current
+                    # MLP output layer.
+                    delta_output = (
+                        delta_activation
+                        * dec_vectors[s, l, i]
+                    )
+
+                    # Apply the contribution at the feature's
+                    # original token position.
+                    y[0, c] = y[0, c] + delta_output
+
+            else:
+
+                # After end_layer, use the original MLP normally
+                # on the current patched residual stream.
+                y = model.mlp(l, x)
+
+            # -----------------------------------------------------
+            # D. Add the MLP output to the residual stream.
+            # -----------------------------------------------------
+
+            x = x + y
+
+        # ---------------------------------------------------------
+        # 4. Compute final logits.
+        # ---------------------------------------------------------
+
+        if freeze_norm:
+            # Reuse the original final normalization denominator.
+            final_denom = cache["final_denom"]
+        else:
+            # Recompute normalization using the final patched stream.
+            final_denom = norm_denominator(x)
+
+        final_norm = center(x) / final_denom
+
+        # Convert the normalized residual stream into logits.
+        logits = model.unembed(final_norm)
+
+        # Return logits for the final token position.
+        logits = logits[0, -1]
+
+        # Stack all MLP read-point residual streams.
+        # Shape: (n_layers, T, d_model).
+        resid_mid = torch.stack(resid_mid)
+
+    return {
+        "logits": logits,
+        "resid_mid": resid_mid
+    }
+
