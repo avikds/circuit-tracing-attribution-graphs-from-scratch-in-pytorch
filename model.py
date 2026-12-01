@@ -1239,3 +1239,77 @@ def attribution_graph(model, clt, tokens, mass=0.95, max_logits=10):
         "local": local
     }
 
+# Step 10 - logit_influence
+def logit_influence(A, logit_weights):
+    """
+    Calculate the probability-weighted influence of every graph node
+    on the output tokens, accounting for both direct and indirect paths.
+
+    Args:
+        A (torch.Tensor): Edge matrix of shape (n, n), where
+            A[target, source] represents the edge weight.
+        logit_weights (torch.Tensor): Tensor of shape (n,), containing
+            output-token probabilities for logit nodes and zero for
+            all other nodes.
+
+    Returns:
+        torch.Tensor: Influence scores of shape (n,).
+    """
+
+    # Validate input dimensions.
+    if A.ndim != 2 or A.shape[0] != A.shape[1]:
+        raise ValueError("A must be a square matrix.")
+
+    n = A.shape[0]
+
+    if logit_weights.shape != (n,):
+        raise ValueError(
+            "logit_weights must have shape (n_nodes,)."
+        )
+
+    # Ensure that the adjacency matrix uses a floating-point dtype.
+    if not A.is_floating_point():
+        A = A.to(torch.get_default_dtype())
+
+    # Move the logit weights to the same device and dtype.
+    logit_weights = logit_weights.to(
+        device=A.device,
+        dtype=A.dtype
+    )
+
+    # ---------------------------------------------------------
+    # 1. Take absolute edge weights and normalize each target row.
+    # ---------------------------------------------------------
+
+    # Ignore the signs of edge weights.
+    A_abs = A.abs()
+
+    # Calculate the total incoming edge weight for each node.
+    row_sums = A_abs.sum(dim=1, keepdim=True)
+
+    # Normalize incoming edges so that every nonempty row sums to 1.
+    # Clamp denominators to avoid division by zero.
+    A_norm = A_abs / row_sums.clamp_min(1e-8)
+
+    # ---------------------------------------------------------
+    # 2. Compute indirect influence through all graph paths.
+    # ---------------------------------------------------------
+
+    # Identity matrix with the same shape, device, and dtype.
+    I = torch.eye(n, device=A.device, dtype=A.dtype)
+
+    # B = (I - A_norm)^(-1) - I
+    #
+    # This captures all paths of length one or greater:
+    # B = A_norm + A_norm^2 + A_norm^3 + ...
+    B = torch.linalg.inv(I - A_norm) - I
+
+    # ---------------------------------------------------------
+    # 3. Calculate probability-weighted node influence.
+    # ---------------------------------------------------------
+
+    # score[j] = sum_t logit_weights[t] * B[t, j]
+    scores = logit_weights @ B
+
+    return scores
+

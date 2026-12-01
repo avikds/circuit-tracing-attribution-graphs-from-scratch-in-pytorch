@@ -19,6 +19,7 @@ python scaffold.py
 - [x] **7.** local_replacement
 - [x] **8.** frozen_gradients
 - [x] **9.** attribution_graph
+- [x] **10.** logit_influence
 
 ---
 
