@@ -1555,3 +1555,166 @@ def prune_graph(
 
     return keep, edge_mask
 
+# Step 12 - graph_scores
+def graph_scores(A, logit_weights, is_emb, is_error):
+    """
+    Calculate the replacement and completeness scores of an
+    attribution graph.
+
+    Error nodes are treated as sources: their incoming edges are
+    removed before computing node influence and evaluation scores.
+
+    Args:
+        A (torch.Tensor):
+            Attribution matrix of shape (n, n), where
+            A[target, source] represents an edge weight.
+
+        logit_weights (torch.Tensor):
+            Output-token probabilities of shape (n,).
+            Non-output nodes have weight zero.
+
+        is_emb (torch.Tensor):
+            Boolean tensor of shape (n,), identifying embedding nodes.
+
+        is_error (torch.Tensor):
+            Boolean tensor of shape (n,), identifying error nodes.
+
+    Returns:
+        tuple:
+            replacement (float): Fraction of output influence
+                attributable to embedding nodes rather than error nodes.
+
+            completeness (float): Importance-weighted fraction of
+                node inputs that do not originate from error nodes.
+    """
+
+    # ---------------------------------------------------------
+    # 1. Validate inputs and prepare tensors.
+    # ---------------------------------------------------------
+
+    if A.ndim != 2 or A.shape[0] != A.shape[1]:
+        raise ValueError("A must be a square matrix.")
+
+    n = A.shape[0]
+
+    if logit_weights.shape != (n,):
+        raise ValueError("logit_weights must have shape (n,).")
+
+    if is_emb.shape != (n,) or is_error.shape != (n,):
+        raise ValueError("is_emb and is_error must have shape (n,).")
+
+    # Convert node masks to boolean tensors on the graph's device.
+    is_emb = is_emb.to(device=A.device, dtype=torch.bool)
+    is_error = is_error.to(device=A.device, dtype=torch.bool)
+
+    # Match the graph's device and dtype.
+    logit_weights = logit_weights.to(
+        device=A.device,
+        dtype=A.dtype
+    )
+
+    # ---------------------------------------------------------
+    # 2. Remove incoming edges of error nodes.
+    # ---------------------------------------------------------
+
+    # Error nodes are treated as sources, so their target rows
+    # must contain no incoming edges.
+    sub = A.clone()
+    sub[is_error, :] = 0
+
+    # Take absolute edge weights.
+    sub = sub.abs()
+
+    # Normalize incoming edge weights independently for each target.
+    row_sums = sub.sum(dim=1, keepdim=True)
+
+    normalized_A = (
+        sub / row_sums.clamp_min(1e-8)
+    )
+
+    # ---------------------------------------------------------
+    # 3. Calculate node influence scores.
+    # ---------------------------------------------------------
+
+    scores = logit_influence(
+        normalized_A,
+        logit_weights
+    )
+
+    # ---------------------------------------------------------
+    # 4. Calculate the replacement score.
+    # ---------------------------------------------------------
+
+    # Total influence reaching the output from embedding nodes.
+    embedding_influence = scores[is_emb].sum()
+
+    # Total influence reaching the output from error nodes.
+    error_influence = scores[is_error].sum()
+
+    # Replacement score: embedding influence divided by the
+    # combined embedding and error influence.
+    replacement_denominator = (
+        embedding_influence + error_influence
+    )
+
+    replacement = (
+        embedding_influence
+        / replacement_denominator.clamp_min(1e-8)
+    )
+
+    # ---------------------------------------------------------
+    # 5. Calculate importance weights for completeness.
+    # ---------------------------------------------------------
+
+    # Output nodes use their actual token probabilities as
+    # importance weights instead of their indirect influence scores.
+    is_output = logit_weights != 0
+
+    node_importance = torch.where(
+        is_output,
+        logit_weights,
+        scores
+    )
+
+    # ---------------------------------------------------------
+    # 6. Identify nodes that have incoming edges.
+    # ---------------------------------------------------------
+
+    # Rows with a positive original incoming edge sum correspond
+    # to nodes that have inputs.
+    has_inputs = row_sums.squeeze(-1) > 0
+
+    # ---------------------------------------------------------
+    # 7. Calculate the fraction of inputs from error nodes.
+    # ---------------------------------------------------------
+
+    # Sum normalized incoming contributions originating from
+    # error nodes for every target node.
+    error_input_fraction = normalized_A[:, is_error].sum(dim=1)
+
+    # Fraction of each node's input that comes from non-error sources.
+    non_error_input_fraction = 1.0 - error_input_fraction
+
+    # ---------------------------------------------------------
+    # 8. Calculate the importance-weighted completeness score.
+    # ---------------------------------------------------------
+
+    # Restrict the calculation to nodes that actually have inputs.
+    weighted_completeness = (
+        node_importance[has_inputs]
+        * non_error_input_fraction[has_inputs]
+    ).sum()
+
+    total_importance = node_importance[has_inputs].sum()
+
+    completeness = (
+        weighted_completeness
+        / total_importance.clamp_min(1e-8)
+    )
+
+    # Return ordinary Python floats.
+    return (
+        float(replacement.item()),
+        float(completeness.item())
+    )
+

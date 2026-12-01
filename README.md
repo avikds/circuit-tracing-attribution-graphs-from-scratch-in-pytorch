@@ -21,6 +21,7 @@ python scaffold.py
 - [x] **9.** attribution_graph
 - [x] **10.** logit_influence
 - [x] **11.** prune_graph
+- [x] **12.** graph_scores
 
 ---
 
