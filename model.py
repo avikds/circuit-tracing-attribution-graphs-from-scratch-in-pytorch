@@ -818,3 +818,139 @@ def local_replacement(model, clt, tokens, factors=None):
         "logits": logits
     }
 
+# Step 8 - frozen_gradients
+def frozen_gradients(model, cache, layer, pos, vector):
+    """
+    Compute gradients of a target node with respect to the input
+    embeddings and every layer's MLP output.
+
+    The frozen forward pass uses the original attention patterns
+    and normalization denominators stored in the cache.
+
+    Args:
+        model: Original Transformer model.
+        cache (dict): Forward-pass cache for a batch of one prompt.
+        layer (int): Target layer. Values from 0 to n_layers are valid.
+                     n_layers represents the final residual stream.
+        pos (int): Target token position.
+        vector (torch.Tensor): Target direction of shape (d_model,).
+
+    Returns:
+        tuple:
+            g_emb: Gradients with respect to embeddings,
+                   shape (T, d_model).
+            g_mlp: Gradients with respect to all MLP outputs,
+                   shape (n_layers, T, d_model).
+    """
+
+    n_layers = model.n_layers
+
+    # Extract the original embedding and MLP output tensors.
+    # Clone them so that the original cache remains unchanged.
+    embeddings = (
+        cache["embed"][0]
+        .detach()
+        .clone()
+        .requires_grad_(True)
+    )
+
+    mlp_outputs = (
+        torch.stack(cache["mlp_out"])[:, 0]
+        .detach()
+        .clone()
+        .requires_grad_(True)
+    )
+
+    # Validate the target layer and token position.
+    seq_len = embeddings.shape[0]
+
+    if not 0 <= layer <= n_layers:
+        raise ValueError(
+            f"layer must be between 0 and {n_layers}."
+        )
+
+    if not 0 <= pos < seq_len:
+        raise ValueError(
+            f"pos must be between 0 and {seq_len - 1}."
+        )
+
+    if vector.shape != (model.d_model,):
+        raise ValueError(
+            f"vector must have shape ({model.d_model},)."
+        )
+
+    with torch.enable_grad():
+
+        # Start from the free input embeddings.
+        # Retain the batch dimension for Transformer operations.
+        x = embeddings.unsqueeze(0)
+
+        target_stream = None
+
+        # -----------------------------------------------------
+        # Frozen forward pass.
+        # -----------------------------------------------------
+
+        for l in range(n_layers):
+
+            # Normalize using the original frozen denominator.
+            n = (
+                center(x)
+                / cache["attn_denom"][l].detach()
+            )
+
+            # Apply attention using the original frozen pattern.
+            attn_out = model.attention_output(
+                l,
+                n,
+                cache["pattern"][l].detach()
+            )
+
+            # Update the residual stream after attention.
+            x = x + attn_out
+
+            # Capture the target stream at the MLP read point.
+            # This occurs BEFORE adding the current layer's MLP output.
+            if l == layer:
+                target_stream = x
+
+            # Add the corresponding MLP output as a free input.
+            x = x + mlp_outputs[l].unsqueeze(0)
+
+        # If layer == n_layers, the target is the final residual
+        # stream after every MLP output has been added.
+        if layer == n_layers:
+            target_stream = x
+
+        # -----------------------------------------------------
+        # Construct the scalar attribution target.
+        # -----------------------------------------------------
+
+        # Target: vector dot residual stream at the selected position.
+        target = torch.sum(
+            target_stream[0, pos] * vector
+        )
+
+        # -----------------------------------------------------
+        # Backward pass.
+        # -----------------------------------------------------
+
+        # Calculate gradients with respect to embeddings and
+        # all MLP outputs in a single autograd operation.
+        g_emb, g_mlp = torch.autograd.grad(
+            outputs=target,
+            inputs=(embeddings, mlp_outputs),
+            allow_unused=True
+        )
+
+        # When no MLP output contributes to the selected target,
+        # return an appropriately shaped zero tensor.
+        if g_mlp is None:
+            g_mlp = torch.zeros_like(mlp_outputs)
+
+        # Likewise, handle an unused embedding input defensively.
+        if g_emb is None:
+            g_emb = torch.zeros_like(embeddings)
+
+    return g_emb, g_mlp
+
