@@ -388,3 +388,82 @@ class CrossLayerTranscoder(nn.Module):
         """
         return self.decode(self.encode(xs))
 
+# Step 4 - clt_loss
+def clt_loss(clt, xs, ys, lam, c):
+    """
+    Compute the reconstruction and sparsity losses for a Cross-Layer
+    Transcoder.
+
+    Args:
+        clt: CrossLayerTranscoder instance.
+        xs (torch.Tensor): Residual streams with shape
+            (n_layers, n, d_model).
+        ys (torch.Tensor): Target MLP outputs with shape
+            (n_layers, n, d_model).
+        lam (float): Sparsity regularization coefficient (lambda).
+        c (float): Scaling coefficient for the tanh sparsity penalty.
+
+    Returns:
+        tuple:
+            mse (torch.Tensor): Reconstruction loss, returned as a
+                single-element tensor.
+            sparsity (torch.Tensor): Weighted tanh sparsity penalty.
+    """
+    # Encode the residual streams into sparse feature activations.
+    acts = clt.encode(xs)
+
+    # Decode the feature activations to reconstruct the MLP outputs.
+    y_hat = clt.decode(acts)
+
+    # Get the masked decoder weights in normalized units.
+    decoder = clt.decoder()
+
+    # ---------------------------------------------------------
+    # 1. Reconstruction loss
+    # ---------------------------------------------------------
+
+    # Normalize reconstruction errors by the output scale of each layer.
+    normalized_error = (
+        y_hat - ys
+    ) / clt.out_scale[:, None, None]
+
+    # Sum squared errors over model dimensions, average over
+    # token positions, and sum across layers.
+    mse = (
+        normalized_error.square()
+        .sum(dim=-1)
+        .mean(dim=-1)
+        .sum()
+    )
+
+    # Keep the reconstruction loss as a single-element tensor.
+    mse = mse.reshape(1)
+
+    # ---------------------------------------------------------
+    # 2. Tanh sparsity penalty
+    # ---------------------------------------------------------
+
+    # Compute the norm of each feature's concatenated decoder vectors.
+    # decoder has shape (n_layers, n_layers, n_features, d_model).
+    # Sum over output layers and model dimensions.
+    decoder_norms = decoder.square().sum(dim=(1, 3)).sqrt()
+
+    # Multiply each feature activation by its corresponding
+    # concatenated decoder-vector norm.
+    weighted_acts = acts * decoder_norms[:, None, :]
+
+    # Apply the tanh sparsity penalty.
+    # Sum over features, average over token positions,
+    # and sum across source layers.
+    sparsity_penalty = (
+        torch.tanh(c * weighted_acts)
+        .sum(dim=-1)
+        .mean(dim=-1)
+        .sum()
+    )
+
+    # Apply the sparsity regularization coefficient.
+    sparsity = lam * sparsity_penalty
+
+    return mse, sparsity
+

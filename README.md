@@ -13,6 +13,7 @@ python scaffold.py
 - [x] **1.** run_with_cache
 - [x] **2.** jumprelu
 - [x] **3.** CrossLayerTranscoder
+- [x] **4.** clt_loss
 
 ---
 
