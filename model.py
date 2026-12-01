@@ -9,6 +9,16 @@ import numpy as np
 # Step 1 - run_with_cache
 import torch
 
+def center(x):
+    """Subtract the mean over the last dimension."""
+    return x - x.mean(dim=-1, keepdim=True)
+
+
+def norm_denominator(x, eps=1e-5):
+    """Calculate the layer normalization denominator."""
+    return (center(x).pow(2).mean(dim=-1, keepdim=True) + eps).sqrt()
+
+
 def run_with_cache(model, tokens):
     """
     Run a forward pass through the Transformer and cache all intermediate
