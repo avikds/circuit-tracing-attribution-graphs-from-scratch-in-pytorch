@@ -649,3 +649,172 @@ def replacement_forward(model, clt, tokens):
 
     return logits
 
+# Step 7 - local_replacement
+def local_replacement(model, clt, tokens, factors=None):
+    """
+    Construct the local replacement model for a single prompt.
+
+    Attention patterns and normalization denominators are frozen
+    using the original model's forward pass. Error terms compensate
+    for imperfect transcoder reconstructions, allowing the local
+    replacement model to reproduce the original model exactly.
+
+    Optional multiplicative factors can be applied to individual
+    feature activations for intervention experiments.
+
+    Args:
+        model: Original Transformer model.
+        clt: Trained CrossLayerTranscoder instance.
+        tokens (torch.Tensor): One-dimensional tensor of token IDs
+            with shape (T,).
+        factors (dict, optional): Mapping of
+            (layer, position, feature_index) to multiplication factor.
+
+    Returns:
+        dict: Contains:
+            - cache: Original forward-pass cache, unchanged.
+            - acts: Feature activations, shape (n_layers, T, n_features).
+            - preacts: Feature preactivations, shape
+                (n_layers, T, n_features).
+            - errors: Error terms, shape (n_layers, T, d_model).
+            - logits: Local replacement model logits,
+                shape (T, n_vocab).
+    """
+
+    with torch.no_grad():
+
+        # ---------------------------------------------------------
+        # 1. Record the original model's forward pass.
+        # ---------------------------------------------------------
+
+        # Add a batch dimension because run_with_cache expects
+        # tokens of shape (B, T).
+        cache = run_with_cache(model, tokens[None])
+
+        # Use an empty dictionary when no feature interventions
+        # have been specified.
+        factors = factors or {}
+
+        # Extract model dimensions.
+        n_layers = model.n_layers
+        seq_len = tokens.shape[0]
+
+        # ---------------------------------------------------------
+        # 2. Compute transcoder activations and error terms.
+        # ---------------------------------------------------------
+
+        # Stack the original residual streams at the MLP read points.
+        # Shape: (n_layers, 1, T, d_model).
+        resid_mid = torch.stack(cache["resid_mid"])
+
+        # Encode the original residual streams.
+        # Shape: (n_layers, 1, T, n_features).
+        base = clt.encode(resid_mid)
+
+        # Calculate the reconstruction errors:
+        # error = true MLP output - transcoder reconstruction.
+        # Shape: (n_layers, 1, T, d_model).
+        errors = (
+            torch.stack(cache["mlp_out"]) - clt.decode(base)
+        )
+
+        # Remove the batch dimension from the error terms.
+        # Shape: (n_layers, T, d_model).
+        errors = errors[:, 0]
+
+        # ---------------------------------------------------------
+        # 3. Initialize local replacement activations.
+        # ---------------------------------------------------------
+
+        # Start the local replacement model from the original
+        # model's embedding stream, retaining the batch dimension.
+        x = cache["embed"]
+
+        # Allocate storage for feature activations and preactivations.
+        # Their batch dimension is removed in the returned dictionary.
+        acts = x.new_zeros(
+            n_layers, seq_len, clt.n_features
+        )
+
+        preacts = torch.empty_like(acts)
+
+        # ---------------------------------------------------------
+        # 4. Execute the local replacement forward pass.
+        # ---------------------------------------------------------
+
+        for l in range(n_layers):
+
+            # Normalize using the ORIGINAL attention denominator.
+            n = center(x) / cache["attn_denom"][l]
+
+            # Apply attention using the ORIGINAL frozen attention pattern.
+            attn_out = model.attention_output(
+                l,
+                n,
+                cache["pattern"][l]
+            )
+
+            # Update the residual stream after attention.
+            x = x + attn_out
+
+            # Record the feature preactivations at the MLP read point.
+            preacts[l] = clt.preactivation(l, x)[0]
+
+            # Compute the JumpReLU feature activations.
+            # Shape: (1, T, n_features).
+            layer_acts = clt.encode_layer(l, x)
+
+            # Store activations without the batch dimension.
+            acts[l] = layer_acts[0]
+
+            # -----------------------------------------------------
+            # 5. Apply optional feature interventions.
+            # -----------------------------------------------------
+
+            # Each factor is applied after feature computation
+            # and before decoding, as required.
+            for (layer, pos, idx), factor in factors.items():
+
+                if layer == l:
+                    acts[l, pos, idx] = (
+                        acts[l, pos, idx] * factor
+                    )
+
+            # -----------------------------------------------------
+            # 6. Add transcoder reconstruction and error nodes.
+            # -----------------------------------------------------
+
+            # Decode contributions from the current and all earlier
+            # feature layers.
+            reconstructed_mlp = clt.decode_layer(l, acts)
+
+            # Add both the reconstructed MLP output and its error term.
+            # This recovers the original MLP output when factors are
+            # not supplied.
+            x = (
+                x
+                + reconstructed_mlp.unsqueeze(0)
+                + errors[l].unsqueeze(0)
+            )
+
+        # ---------------------------------------------------------
+        # 7. Compute logits using the ORIGINAL final denominator.
+        # ---------------------------------------------------------
+
+        final_norm = center(x) / cache["final_denom"]
+
+        logits = model.unembed(final_norm)
+
+        # Remove the batch dimension from the logits.
+        logits = logits[0]
+
+    # Return the original cache unchanged and all local
+    # replacement model computations.
+    return {
+        "cache": cache,
+        "acts": acts,
+        "preacts": preacts,
+        "errors": errors,
+        "logits": logits
+    }
+

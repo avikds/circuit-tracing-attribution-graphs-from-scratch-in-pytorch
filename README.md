@@ -16,6 +16,7 @@ python scaffold.py
 - [x] **4.** clt_loss
 - [x] **5.** train_clt
 - [x] **6.** replacement_forward
+- [x] **7.** local_replacement
 
 ---
 
