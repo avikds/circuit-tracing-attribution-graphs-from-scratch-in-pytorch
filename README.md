@@ -14,6 +14,7 @@ python scaffold.py
 - [x] **2.** jumprelu
 - [x] **3.** CrossLayerTranscoder
 - [x] **4.** clt_loss
+- [x] **5.** train_clt
 
 ---
 

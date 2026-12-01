@@ -467,3 +467,122 @@ def clt_loss(clt, xs, ys, lam, c):
 
     return mse, sparsity
 
+# Step 5 - train_clt
+def train_clt(
+    clt,
+    xs,
+    ys,
+    steps,
+    lam,
+    c=1.0,
+    lr=1e-3,
+    batch_size=256,
+    seed=0
+):
+    """
+    Train a Cross-Layer Transcoder using reconstruction and sparsity losses.
+
+    The input and output normalization scales are estimated from the
+    recorded activations. The sparsity coefficient increases linearly
+    from zero to lam throughout training.
+
+    Args:
+        clt: CrossLayerTranscoder instance.
+        xs (torch.Tensor): Recorded residual streams with shape
+            (n_layers, n, d_model).
+        ys (torch.Tensor): Target MLP outputs with shape
+            (n_layers, n, d_model).
+        steps (int): Number of optimization steps.
+        lam (float): Maximum sparsity regularization coefficient.
+        c (float): Scaling coefficient for the tanh sparsity penalty.
+        lr (float): Adam learning rate.
+        batch_size (int): Number of token positions sampled per step.
+        seed (int): Random seed for reproducible batch sampling.
+
+    Returns:
+        list: Training history containing one dictionary per step.
+              Each dictionary stores step, lam, mse, and sparsity.
+    """
+
+    # ---------------------------------------------------------
+    # 1. Initialize normalization scales from recorded data.
+    # ---------------------------------------------------------
+    with torch.no_grad():
+
+        # RMS of the residual stream for each layer.
+        in_scale = xs.square().mean(dim=(1, 2)).sqrt()
+
+        # RMS of the MLP outputs for each layer.
+        out_scale = ys.square().mean(dim=(1, 2)).sqrt()
+
+        # Store the scales in the existing registered buffers.
+        clt.in_scale.copy_(in_scale)
+        clt.out_scale.copy_(out_scale)
+
+    # ---------------------------------------------------------
+    # 2. Initialize the random generator and Adam optimizer.
+    # ---------------------------------------------------------
+
+    # Dedicated generator ensures reproducible batch sampling.
+    g = torch.Generator().manual_seed(seed)
+
+    # Adam optimizer over all trainable transcoder parameters.
+    optimizer = torch.optim.Adam(clt.parameters(), lr=lr)
+
+    # Number of available token positions.
+    n = xs.shape[1]
+
+    # Store training metrics for every optimization step.
+    history = []
+
+    # ---------------------------------------------------------
+    # 3. Training loop.
+    # ---------------------------------------------------------
+    for step in range(steps):
+
+        # Linearly increase the sparsity coefficient from zero
+        # to lam over the complete training run.
+        lam_t = lam * step / max(1, steps - 1)
+
+        # Randomly sample token positions.
+        # The same positions are used for every Transformer layer.
+        idx = torch.randperm(n, generator=g)[:batch_size]
+
+        # Select the corresponding residual streams and MLP outputs.
+        xs_batch = xs[:, idx]
+        ys_batch = ys[:, idx]
+
+        # Reset gradients from the previous optimization step.
+        optimizer.zero_grad()
+
+        # Calculate reconstruction and sparsity losses.
+        mse, sparsity = clt_loss(
+            clt,
+            xs_batch,
+            ys_batch,
+            lam_t,
+            c
+        )
+
+        # Combine both losses into the training objective.
+        loss = mse.sum() + sparsity
+
+        # Backpropagate through the transcoder.
+        loss.backward()
+
+        # Update trainable parameters using Adam.
+        optimizer.step()
+
+        # Record the metrics for this optimization step.
+        history.append({
+            "step": step,
+            "lam": lam_t,
+            "mse": float(mse.detach()),
+            "sparsity": float(sparsity.detach())
+        })
+
+    # ---------------------------------------------------------
+    # 4. Return the complete training history.
+    # ---------------------------------------------------------
+    return history
+
