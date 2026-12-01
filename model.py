@@ -586,3 +586,66 @@ def train_clt(
     # ---------------------------------------------------------
     return history
 
+# Step 6 - replacement_forward
+def replacement_forward(model, clt, tokens):
+    """
+    Run the Transformer replacement model using the Cross-Layer
+    Transcoder in place of the original MLPs.
+
+    Attention patterns and normalization denominators are recomputed
+    from the replacement model's own residual stream.
+
+    Args:
+        model: The original Transformer model.
+        clt: Trained CrossLayerTranscoder instance.
+        tokens (torch.Tensor): Input token IDs of shape (B, T).
+
+    Returns:
+        torch.Tensor: Replacement-model logits of shape
+            (B, T, n_vocab).
+    """
+    with torch.no_grad():
+
+        # Initialize the residual stream using token and position embeddings.
+        x = model.embed(tokens)
+
+        # Store the transcoder feature activations for every source layer.
+        # Shape: (n_layers, B, T, n_features).
+        acts = x.new_zeros(
+            model.n_layers,
+            *x.shape[:-1],
+            clt.n_features
+        )
+
+        # Execute the replacement Transformer layer by layer.
+        for l in range(model.n_layers):
+
+            # Normalize the current residual stream before attention.
+            n = center(x) / norm_denominator(x)
+
+            # Compute the attention pattern using the replacement stream.
+            pattern = model.attention_pattern(l, n)
+
+            # Apply the attention output and update the residual stream.
+            attn_out = model.attention_output(l, n, pattern)
+            x = x + attn_out
+
+            # Compute the current layer's transcoder feature activations
+            # from the residual stream after attention.
+            acts[l] = clt.encode_layer(l, x)
+
+            # Reconstruct the MLP output using the current layer's
+            # features and all previously computed layer features.
+            mlp_reconstruction = clt.decode_layer(l, acts)
+
+            # Replace the original MLP output with the reconstruction.
+            x = x + mlp_reconstruction
+
+        # Apply the final normalization.
+        final_norm = center(x) / norm_denominator(x)
+
+        # Convert the final normalized residual stream into logits.
+        logits = model.unembed(final_norm)
+
+    return logits
+
