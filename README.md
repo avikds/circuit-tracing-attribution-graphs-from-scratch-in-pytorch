@@ -20,6 +20,7 @@ python scaffold.py
 - [x] **8.** frozen_gradients
 - [x] **9.** attribution_graph
 - [x] **10.** logit_influence
+- [x] **11.** prune_graph
 
 ---
 

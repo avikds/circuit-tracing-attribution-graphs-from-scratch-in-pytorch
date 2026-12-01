@@ -1313,3 +1313,245 @@ def logit_influence(A, logit_weights):
 
     return scores
 
+# Step 11 - prune_graph
+def prune_graph(
+    A,
+    logit_weights,
+    prunable,
+    node_threshold=0.8,
+    edge_threshold=0.98
+):
+    """
+    Prune an attribution graph using two cumulative-influence thresholds.
+
+    Stage 1: Prune eligible nodes according to their cumulative
+    indirect influence on output tokens.
+
+    Stage 2: Prune edges in the remaining graph according to their
+    normalized edge contributions and target-node influence.
+
+    Args:
+        A (torch.Tensor):
+            Edge matrix of shape (n, n), where A[target, source]
+            represents the attribution edge weight.
+
+        logit_weights (torch.Tensor):
+            Output-token probabilities of shape (n,).
+            Non-output nodes have weight zero.
+
+        prunable (torch.Tensor):
+            Boolean tensor of shape (n,). True indicates that a node
+            is eligible for pruning. Embedding, error, and output
+            nodes should have False values.
+
+        node_threshold (float):
+            Maximum cumulative influence share for retaining nodes.
+
+        edge_threshold (float):
+            Minimum cumulative edge-score share used to determine
+            the edge pruning cutoff.
+
+    Returns:
+        tuple:
+            keep (torch.Tensor):
+                Boolean tensor of shape (n,), indicating retained nodes.
+
+            edge_mask (torch.Tensor):
+                Boolean tensor of shape (n, n), indicating retained edges.
+    """
+
+    # ---------------------------------------------------------
+    # Validate inputs.
+    # ---------------------------------------------------------
+
+    if A.ndim != 2 or A.shape[0] != A.shape[1]:
+        raise ValueError("A must be a square matrix.")
+
+    n = A.shape[0]
+
+    if logit_weights.shape != (n,):
+        raise ValueError(
+            "logit_weights must have shape (n,)."
+        )
+
+    if prunable.shape != (n,):
+        raise ValueError(
+            "prunable must have shape (n,)."
+        )
+
+    if not 0.0 <= node_threshold <= 1.0:
+        raise ValueError("node_threshold must be between 0 and 1.")
+
+    if not 0.0 <= edge_threshold <= 1.0:
+        raise ValueError("edge_threshold must be between 0 and 1.")
+
+    # Ensure all computations use compatible devices and dtypes.
+    logit_weights = logit_weights.to(
+        device=A.device,
+        dtype=A.dtype
+    )
+
+    prunable = prunable.to(
+        device=A.device,
+        dtype=torch.bool
+    )
+
+    # ---------------------------------------------------------
+    # Stage 1: Node pruning.
+    # ---------------------------------------------------------
+
+    # Calculate the indirect influence score of every node.
+    scores = logit_influence(A, logit_weights)
+
+    # Identify non-output nodes.
+    # Output nodes have nonzero logit probabilities.
+    non_output = logit_weights == 0
+
+    non_output_indices = torch.nonzero(
+        non_output,
+        as_tuple=True
+    )[0]
+
+    # Begin by retaining every node that cannot be pruned.
+    keep = ~prunable.clone()
+
+    if non_output_indices.numel() > 0:
+
+        # Sort ALL non-output nodes by influence, largest first.
+        # Stable sorting preserves their original order when scores tie.
+        sorted_order = torch.argsort(
+            scores[non_output_indices],
+            descending=True,
+            stable=True
+        )
+
+        sorted_indices = non_output_indices[sorted_order]
+
+        sorted_scores = scores[sorted_indices]
+
+        # Compute cumulative influence share.
+        total_score = sorted_scores.sum()
+
+        cumulative_share = (
+            sorted_scores.cumsum(dim=0)
+            / total_score.clamp_min(1e-8)
+        )
+
+        # A node passes if its cumulative share is <= node_threshold.
+        passes = cumulative_share <= node_threshold
+
+        # A node is retained if it passes OR is not eligible for pruning.
+        keep[sorted_indices] = (
+            passes | (~prunable[sorted_indices])
+        )
+
+    # ---------------------------------------------------------
+    # Stage 2: Construct the node-pruned graph.
+    # ---------------------------------------------------------
+
+    # Copy the original adjacency matrix.
+    sub = A.clone()
+
+    # Remove all edges connected to dropped nodes.
+    sub[~keep, :] = 0
+    sub[:, ~keep] = 0
+
+    # ---------------------------------------------------------
+    # Normalize absolute incoming edge weights by target row.
+    # ---------------------------------------------------------
+
+    sub_abs = sub.abs()
+
+    row_sums = sub_abs.sum(
+        dim=1,
+        keepdim=True
+    )
+
+    # Normalize each nonempty row.
+    normalized_edges = (
+        sub_abs / row_sums.clamp_min(1e-8)
+    )
+
+    # ---------------------------------------------------------
+    # Calculate node scores on the pruned graph.
+    # ---------------------------------------------------------
+
+    node_scores = logit_influence(
+        sub,
+        logit_weights
+    )
+
+    # Output-node scores are their actual token probabilities,
+    # rather than their indirect influence scores.
+    output_nodes = ~non_output
+
+    node_scores = torch.where(
+        output_nodes,
+        logit_weights,
+        node_scores
+    )
+
+    # ---------------------------------------------------------
+    # Calculate edge scores.
+    # ---------------------------------------------------------
+
+    # Edge score = normalized edge weight * target-node score.
+    #
+    # Shape: (n, n), indexed as [target, source].
+    edge_scores = (
+        normalized_edges * node_scores[:, None]
+    )
+
+    # ---------------------------------------------------------
+    # Determine the edge pruning cutoff.
+    # ---------------------------------------------------------
+
+    # Consider every edge, sorted from highest score to lowest.
+    flat_scores = edge_scores.reshape(-1)
+
+    sorted_edge_scores, _ = torch.sort(
+        flat_scores,
+        descending=True,
+        stable=True
+    )
+
+    # Total contribution of all edges.
+    total_edge_score = sorted_edge_scores.sum()
+
+    if total_edge_score <= 0:
+        # No positive edge contributions remain.
+        edge_mask = torch.zeros_like(
+            A,
+            dtype=torch.bool
+        )
+
+    else:
+
+        # Calculate cumulative edge-score share.
+        cumulative_edge_share = (
+            sorted_edge_scores.cumsum(dim=0)
+            / total_edge_score
+        )
+
+        # Find the first position reaching edge_threshold.
+        crossing = torch.nonzero(
+            cumulative_edge_share >= edge_threshold,
+            as_tuple=True
+        )[0]
+
+        if crossing.numel() > 0:
+            cut = sorted_edge_scores[crossing[0]]
+        else:
+            # Retain every positive edge if the threshold
+            # cannot be reached.
+            cut = sorted_edge_scores[-1]
+
+        # Retain edges whose score is at least the cutoff,
+        # provided their score is strictly positive.
+        edge_mask = (
+            (edge_scores >= cut)
+            & (edge_scores > 0)
+        )
+
+    return keep, edge_mask
+
