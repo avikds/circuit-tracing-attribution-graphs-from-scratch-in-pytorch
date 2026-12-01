@@ -954,3 +954,288 @@ def frozen_gradients(model, cache, layer, pos, vector):
 
     return g_emb, g_mlp
 
+# Step 9 - attribution_graph
+def attribution_graph(model, clt, tokens, mass=0.95, max_logits=10):
+    """
+    Build the attribution graph for a single input prompt.
+
+    The graph contains embedding nodes, active transcoder feature nodes,
+    error nodes, and selected output-token nodes.
+
+    Edge weights are computed using frozen gradients and virtual
+    decoder weights.
+
+    Args:
+        model: Original Transformer model.
+        clt: CrossLayerTranscoder instance.
+        tokens (torch.Tensor): One-dimensional input token tensor (T,).
+        mass (float): Cumulative output probability threshold used
+            to select output-token nodes.
+        max_logits (int): Maximum number of output-token nodes.
+
+    Returns:
+        dict containing:
+            nodes: Ordered list of graph nodes.
+            A: Attribution matrix of shape (n_nodes, n_nodes),
+               indexed as A[target, source].
+            logit_weights: Probability associated with each logit node,
+               and zero for every other node.
+            local: Local replacement model results.
+    """
+
+    # ---------------------------------------------------------
+    # 1. Construct the local replacement model.
+    # ---------------------------------------------------------
+
+    local = local_replacement(model, clt, tokens)
+
+    # Retrieve the original forward-pass cache.
+    cache = local["cache"]
+
+    n_layers = model.n_layers
+    seq_len = tokens.shape[0]
+
+    # ---------------------------------------------------------
+    # 2. Identify output-token nodes.
+    # ---------------------------------------------------------
+
+    # Calculate probabilities at the final token position.
+    probs = torch.softmax(local["logits"][-1], dim=-1)
+
+    # Sort tokens from most probable to least probable.
+    sorted_tokens = torch.argsort(probs, descending=True)
+
+    # Limit the number of candidate output tokens.
+    top_k = min(max_logits, probs.numel())
+
+    if top_k < 1:
+        raise ValueError("max_logits must be at least 1.")
+
+    top_tokens = sorted_tokens[:top_k]
+    top_probs = probs[top_tokens]
+
+    # Find the smallest number of top tokens whose cumulative
+    # probability is strictly greater than the requested mass.
+    cumulative_probs = top_probs.cumsum(dim=0)
+
+    crossings = torch.nonzero(
+        cumulative_probs > mass,
+        as_tuple=False
+    )
+
+    if crossings.numel() > 0:
+        n_logits = int(crossings[0, 0].item()) + 1
+    else:
+        # If the probability threshold cannot be reached within
+        # max_logits, retain all available candidate tokens.
+        n_logits = top_k
+
+    selected_tokens = top_tokens[:n_logits]
+
+    # ---------------------------------------------------------
+    # 3. Construct graph nodes in the required order.
+    # ---------------------------------------------------------
+
+    nodes = []
+
+    # (a) Embedding nodes: one node for every input position.
+    for c in range(seq_len):
+        nodes.append(("emb", c))
+
+    # (b) Active feature nodes, ordered by layer, position, index.
+    active_features = torch.nonzero(
+        local["acts"] > 0,
+        as_tuple=False
+    ).tolist()
+
+    for l, c, i in active_features:
+        nodes.append(("feature", l, c, i))
+
+    # (c) Error nodes for every layer and token position.
+    for l in range(n_layers):
+        for c in range(seq_len):
+            nodes.append(("error", l, c))
+
+    # (d) Output-token nodes, ordered by descending probability.
+    for token in selected_tokens.tolist():
+        nodes.append(("logit", int(token)))
+
+    # Create a mapping from node tuples to their matrix indices.
+    node_to_idx = {
+        node: idx
+        for idx, node in enumerate(nodes)
+    }
+
+    n_nodes = len(nodes)
+
+    # ---------------------------------------------------------
+    # 4. Initialize the attribution matrix and logit weights.
+    # ---------------------------------------------------------
+
+    A = local["acts"].new_zeros(
+        (n_nodes, n_nodes)
+    )
+
+    logit_weights = local["acts"].new_zeros(n_nodes)
+
+    # Store probabilities only for output-token nodes.
+    for token in selected_tokens.tolist():
+        token = int(token)
+        idx = node_to_idx[("logit", token)]
+        logit_weights[idx] = probs[token]
+
+    # ---------------------------------------------------------
+    # 5. Prepare decoder vectors in the model's original units.
+    # ---------------------------------------------------------
+
+    # Shape: (n_layers, n_layers, n_features, d_model).
+    # First layer index: source layer.
+    # Second layer index: output layer.
+    decoder_vectors = clt.dec_vectors().detach()
+
+    # ---------------------------------------------------------
+    # 6. Compute edges into every feature and logit target.
+    # ---------------------------------------------------------
+
+    # Only feature and logit nodes are targets.
+    target_nodes = [
+        node for node in nodes
+        if node[0] in ("feature", "logit")
+    ]
+
+    for target_node in target_nodes:
+
+        # -----------------------------------------------------
+        # Determine the target's layer, position and direction.
+        # -----------------------------------------------------
+
+        if target_node[0] == "feature":
+
+            _, layer, pos, feature_idx = target_node
+
+            # A feature target reads the residual stream along
+            # its encoder direction in the model's own units.
+            v_in = clt.enc_vectors()[
+                layer, feature_idx
+            ].detach()
+
+        else:
+
+            _, token = target_node
+
+            # A logit target reads the final residual stream.
+            layer = n_layers
+            pos = seq_len - 1
+
+            # Center the unembedding direction relative to the
+            # mean logit direction and freeze final normalization.
+            W_U = model.unembed.weight.detach()
+
+            v_in = center(
+                (
+                    W_U[token] - W_U.mean(dim=0)
+                ) / cache["final_denom"][0, -1]
+            ).detach()
+
+        # -----------------------------------------------------
+        # Compute gradients into the target node.
+        # -----------------------------------------------------
+
+        g_emb, g_mlp = frozen_gradients(
+            model,
+            cache,
+            layer,
+            pos,
+            v_in
+        )
+
+        # -----------------------------------------------------
+        # 7. Edges from embedding nodes.
+        # -----------------------------------------------------
+
+        # Contribution of each embedding position:
+        # E[c] dot d(target)/dE[c].
+        emb_contributions = (
+            cache["embed"][0] * g_emb
+        ).sum(dim=-1)
+
+        for c in range(seq_len):
+
+            source_idx = node_to_idx[("emb", c)]
+
+            A[
+                node_to_idx[target_node],
+                source_idx
+            ] = emb_contributions[c]
+
+        # -----------------------------------------------------
+        # 8. Edges from error nodes.
+        # -----------------------------------------------------
+
+        # Each error node contributes its residual error multiplied
+        # by the corresponding frozen MLP-output gradient.
+        error_contributions = (
+            local["errors"] * g_mlp
+        ).sum(dim=-1)
+
+        for l in range(n_layers):
+            for c in range(seq_len):
+
+                source_idx = node_to_idx[("error", l, c)]
+
+                A[
+                    node_to_idx[target_node],
+                    source_idx
+                ] = error_contributions[l, c]
+
+        # -----------------------------------------------------
+        # 9. Edges from active feature nodes.
+        # -----------------------------------------------------
+
+        target_idx = node_to_idx[target_node]
+
+        for source_node in nodes:
+
+            if source_node[0] != "feature":
+                continue
+
+            _, source_layer, source_pos, source_feature = source_node
+
+            # Activation of the source feature.
+            activation = local["acts"][
+                source_layer,
+                source_pos,
+                source_feature
+            ]
+
+            # Virtual contribution of this source feature to
+            # every MLP output layer at its token position.
+            #
+            # Sum over all output layers:
+            # decoder[source_layer, output_layer, feature]
+            # dot g_mlp[output_layer, source_position].
+            virtual_weight = (
+                decoder_vectors[
+                    source_layer, :, source_feature, :
+                ]
+                * g_mlp[:, source_pos, :]
+            ).sum()
+
+            # Edge weight = source activation * virtual weight.
+            edge_weight = activation * virtual_weight
+
+            source_idx = node_to_idx[source_node]
+
+            A[target_idx, source_idx] = edge_weight
+
+    # ---------------------------------------------------------
+    # 10. Return the complete attribution graph.
+    # ---------------------------------------------------------
+
+    return {
+        "nodes": nodes,
+        "A": A,
+        "logit_weights": logit_weights,
+        "local": local
+    }
+
