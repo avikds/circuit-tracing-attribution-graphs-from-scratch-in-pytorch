@@ -181,3 +181,210 @@ def jumprelu(z, threshold, bandwidth=1.0):
 
     return JumpReLUFunction.apply(z, threshold, bandwidth)
 
+# Step 3 - CrossLayerTranscoder
+import math
+import torch.nn as nn
+
+
+class CrossLayerTranscoder(nn.Module):
+    """
+    Cross-Layer Transcoder (CLT).
+
+    Features at source layer s read the residual stream from that layer
+    and can write to the MLP outputs of layer s and every subsequent
+    layer. When cross_layer=False, each layer writes only to itself.
+    """
+
+    def __init__(
+        self,
+        n_layers,
+        d_model,
+        n_features,
+        cross_layer=True,
+        threshold=0.03,
+        bandwidth=1.0
+    ):
+        super().__init__()
+
+        if threshold <= 0:
+            raise ValueError("threshold must be positive.")
+
+        if bandwidth <= 0:
+            raise ValueError("bandwidth must be positive.")
+
+        self.n_layers = n_layers
+        self.d_model = d_model
+        self.n_features = n_features
+        self.bandwidth = bandwidth
+
+        # Encoder weights: one set of feature directions per source layer.
+        self.W_enc = nn.Parameter(
+            torch.empty(n_layers, n_features, d_model)
+        )
+
+        # Initialize encoder weights uniformly in ±1/sqrt(n_features).
+        enc_bound = 1.0 / math.sqrt(n_features)
+        nn.init.uniform_(self.W_enc, -enc_bound, enc_bound)
+
+        # Decoder weights indexed by [source layer, output layer].
+        self.W_dec = nn.Parameter(
+            torch.empty(n_layers, n_layers, n_features, d_model)
+        )
+
+        # Initialize decoder weights uniformly in
+        # ±1/sqrt(n_layers * d_model).
+        dec_bound = 1.0 / math.sqrt(n_layers * d_model)
+        nn.init.uniform_(self.W_dec, -dec_bound, dec_bound)
+
+        # Store logarithms of the feature thresholds.
+        self.log_threshold = nn.Parameter(
+            torch.full(
+                (n_layers, n_features),
+                math.log(threshold)
+            )
+        )
+
+        # Construct the decoder connectivity mask.
+        # Cross-layer mode allows writes to the current and later layers.
+        if cross_layer:
+            dec_mask = torch.triu(torch.ones(n_layers, n_layers))
+        else:
+            # Per-layer mode allows writes only to the same layer.
+            dec_mask = torch.eye(n_layers)
+
+        self.register_buffer("dec_mask", dec_mask)
+
+        # Input and output normalization scales.
+        # These are buffers rather than trainable parameters.
+        self.register_buffer("in_scale", torch.ones(n_layers))
+        self.register_buffer("out_scale", torch.ones(n_layers))
+
+    def decoder(self):
+        """
+        Return decoder weights with the connectivity mask applied.
+
+        Returns:
+            Tensor of shape (n_layers, n_layers, n_features, d_model).
+        """
+        mask = self.dec_mask[:, :, None, None]
+        return self.W_dec * mask
+
+    def enc_vectors(self):
+        """
+        Return encoder vectors expressed in the model's original units.
+
+        Input scales normalize the residual stream before encoding.
+        """
+        return self.W_enc / self.in_scale[:, None, None]
+
+    def dec_vectors(self):
+        """
+        Return decoder vectors expressed in the model's original units.
+
+        Each output layer's decoder vectors are multiplied by its
+        corresponding output scale.
+        """
+        return self.decoder() * self.out_scale[None, :, None, None]
+
+    def preactivation(self, l, x):
+        """
+        Compute feature preactivations for layer l.
+
+        Args:
+            l: Source layer index.
+            x: Residual stream of shape (..., d_model).
+
+        Returns:
+            Feature preactivations of shape (..., n_features).
+        """
+        return x @ self.enc_vectors()[l].T
+
+    def encode_layer(self, l, x):
+        """
+        Encode the residual stream of layer l using JumpReLU.
+
+        Each feature has its own learnable threshold.
+        """
+        z = self.preactivation(l, x)
+        threshold = self.log_threshold[l].exp()
+
+        return jumprelu(
+            z,
+            threshold,
+            bandwidth=self.bandwidth
+        )
+
+    def decode_layer(self, l, acts):
+        """
+        Decode contributions from all source layers up to layer l.
+
+        Only features from source layers s <= l contribute to the
+        reconstruction of output layer l.
+
+        Args:
+            l: Target output layer index.
+            acts: Feature activations with shape
+                  (n_layers, ..., n_features).
+
+        Returns:
+            Reconstructed MLP output of shape (..., d_model).
+        """
+        dec = self.dec_vectors()
+
+        # Accumulate contributions only from source layers <= l.
+        output = None
+
+        for s in range(l + 1):
+            contribution = acts[s] @ dec[s, l]
+
+            if output is None:
+                output = contribution
+            else:
+                output = output + contribution
+
+        return output
+
+    def encode(self, xs):
+        """
+        Encode residual streams from all Transformer layers.
+
+        Args:
+            xs: Tensor of shape (n_layers, ..., d_model).
+
+        Returns:
+            Feature activations of shape
+            (n_layers, ..., n_features).
+        """
+        return torch.stack(
+            [
+                self.encode_layer(l, xs[l])
+                for l in range(self.n_layers)
+            ],
+            dim=0
+        )
+
+    def decode(self, acts):
+        """
+        Decode feature activations into reconstructed MLP outputs.
+
+        Args:
+            acts: Tensor of shape (n_layers, ..., n_features).
+
+        Returns:
+            Reconstructed outputs of shape
+            (n_layers, ..., d_model).
+        """
+        return torch.stack(
+            [
+                self.decode_layer(l, acts)
+                for l in range(self.n_layers)
+            ],
+            dim=0
+        )
+
+    def forward(self, xs):
+        """
+        Encode all layer activations and reconstruct their MLP outputs.
+        """
+        return self.decode(self.encode(xs))
+
